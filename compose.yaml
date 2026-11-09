@@ -1,0 +1,92 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: webhook
+      POSTGRES_PASSWORD: webhook
+      POSTGRES_DB: webhook
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U webhook -d webhook"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+    ports: ["5432:5432"]
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+  migrate:
+    image: postgres:17-alpine
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment: {PGPASSWORD: webhook}
+    volumes: ["./migrations:/migrations:ro"]
+    command: ["sh", "-c", "for f in /migrations/*.up.sql; do psql -v ON_ERROR_STOP=1 -h postgres -U webhook -d webhook -f $$f; done"]
+  api:
+    image: go-webhook-delivery:local
+    build: {context: .}
+    command: ["api"]
+    depends_on: {migrate: {condition: service_completed_successfully}, receiver: {condition: service_healthy}}
+    environment:
+      DATABASE_URL: postgres://webhook:webhook@postgres:5432/webhook?sslmode=disable
+      API_TOKEN: demo-token
+      WEBHOOK_URL: http://receiver:8081/webhooks
+      WEBHOOK_SECRET: demo-signing-secret
+      API_ADDR: :8080
+    ports: ["8080:8080"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/healthz"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+  worker:
+    image: go-webhook-delivery:local
+    build: {context: .}
+    command: ["worker"]
+    depends_on: {migrate: {condition: service_completed_successfully}, receiver: {condition: service_healthy}}
+    environment:
+      DATABASE_URL: postgres://webhook:webhook@postgres:5432/webhook?sslmode=disable
+      WEBHOOK_SECRET: demo-signing-secret
+      WORKER_CONCURRENCY: 2
+      POLL_INTERVAL: 100ms
+      REQUEST_TIMEOUT: 700ms
+      CLAIM_LEASE: 3s
+      MAX_ATTEMPTS: 4
+      BACKOFF_BASE: 250ms
+      BACKOFF_CAP: 1s
+    healthcheck:
+      test: ["CMD-SHELL", "kill -0 1"]
+      interval: 5s
+      timeout: 2s
+      retries: 5
+  receiver:
+    image: go-webhook-delivery:local
+    build: {context: .}
+    command: ["receiver"]
+    depends_on: {migrate: {condition: service_completed_successfully}}
+    environment:
+      DATABASE_URL: postgres://webhook:webhook@postgres:5432/webhook?sslmode=disable
+      WEBHOOK_SECRET: demo-signing-secret
+      API_TOKEN: demo-token
+      REQUEST_TIMEOUT: 700ms
+      RECEIVER_ADDR: :8081
+      SIGNATURE_TOLERANCE: 5m
+    ports: ["8081:8081"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8081/healthz"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+  demo:
+    image: go-webhook-delivery:local
+    command: ["demo"]
+    profiles: ["tools"]
+    depends_on: {api: {condition: service_healthy}, worker: {condition: service_healthy}}
+    environment:
+      API_BASE: http://api:8080
+      RECEIVER_BASE: http://receiver:8081
+      API_TOKEN: demo-token
+  test:
+    image: golang:1.23-alpine
+    profiles: ["tools"]
+    working_dir: /src
+    volumes: [".:/src"]
+    command: ["sh", "-c", "apk add --no-cache build-base >/dev/null && go test -race ./..."]
+volumes: {pgdata: {}}
